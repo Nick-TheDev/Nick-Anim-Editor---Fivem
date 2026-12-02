@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Package release archive
+        run: |
+          mkdir -p release-pkg
+          cp -r dist/* release-pkg/
+
+          cat << 'EOF' > release-pkg/RUN.bat
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+
+          npx --version >nul 2>nul
+          if %errorlevel%==0 (
+            start "" http://localhost:4173
+            call npx -y serve -s . -l 4173
+            exit /b 0
+          )
+
+          python --version >nul 2>nul
+          if %errorlevel%==0 (
+            start "" http://localhost:4173
+            python -m http.server 4173
+            exit /b 0
+          )
+
+          echo Installa Node.js (https://nodejs.org/) o Python 3 per avviare Nick Anim Editor.
+          pause
+          EOF
+
+          cat << 'EOF' > release-pkg/run.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          if command -v python3 >/dev/null 2>&1; then
+            (sleep 1 && (command -v xdg-open >/dev/null && xdg-open http://localhost:4173 || command -v open >/dev/null && open http://localhost:4173 || true)) &
+            python3 -m http.server 4173
+          elif command -v npx >/dev/null 2>&1; then
+            (sleep 1 && (command -v xdg-open >/dev/null && xdg-open http://localhost:4173 || command -v open >/dev/null && open http://localhost:4173 || true)) &
+            npx -y serve -s . -l 4173
+          else
+            echo "Install Python 3 or Node.js to start the local server on http://localhost:4173"
+            exit 1
+          fi
+          EOF
+          chmod +x release-pkg/run.sh
+
+          (cd release-pkg && zip -r "../Nick-Anim-Editor-${GITHUB_REF_NAME}.zip" .)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="Nick-Anim-Editor-${TAG}.zip"
+          sed "s/__ARCHIVE__/${ARCHIVE}/g" << 'NOTES' > release-notes.md
+          ### Come avviarlo
+
+          **Opzione 1 — Pacchetto pronto (consigliato)**
+          1. Scarica **`__ARCHIVE__`** qui sotto ed estrailo in una cartella.
+          2. Avvia **`RUN.bat`** (Windows) oppure **`./run.sh`** (macOS/Linux). *(Richiede Node.js oppure Python 3 installato).*
+          3. L'editor si apre su `http://localhost:4173`.
+
+          **Opzione 2 — Da codice sorgente**
+          ```bash
+          git clone https://github.com/Nick-TheDev/Nick-Anim-Editor---Fivem.git
+          cd Nick-Anim-Editor---Fivem
+          npm install
+          npm run dev
+          ```
+          Oppure su Windows fai doppio clic su `start.bat`.
+
+          ### Funzionalità incluse
+          - Rig GTA V `mp_m_freemode_01` (`MP_M`, `MP_F`) + `Dog`, doppio ped (`Ped A` / `Ped B`).
+          - Import binario RSC7 `.ycd`, `.ycd.xml`, `.json` e prop di riferimento `.glb` / `.obj` / `.ydr` / `.ydr.xml`.
+          - Timeline keyframe, mirror editing, undo/redo, shortcut viewport.
+          - Export binario `.ycd` compatibile con CodeWalker / FiveM oppure pacchetto ZIP risorsa FiveM (`fxmanifest.lua`, `client.lua`, `stream/*.ycd`).
+          NOTES
+
+          gh release create "$TAG" "$ARCHIVE" \
+            --title "Nick Anim Editor ${TAG}" \
+            --notes-file release-notes.md

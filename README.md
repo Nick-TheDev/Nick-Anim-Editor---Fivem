@@ -4,6 +4,40 @@ Browser-based 3D keyframe animation editor for GTA V and FiveM (`.ycd`).
 
 Built with React, TypeScript, and Three.js on top of the Rockstar `mp_m_freemode_01` skeleton, with direct RSC7 `.ycd` import/export and FiveM resource packaging.
 
+## Quick Start
+
+### Option 1 — Prebuilt Release (Recommended)
+
+1. Download the latest archive from [Releases](https://github.com/Nick-TheDev/Nick-Anim-Editor---Fivem/releases).
+2. Extract the zip to a folder.
+3. Run `RUN.bat` on Windows (or `./run.sh` on macOS/Linux) — requires either Python 3 or Node.js.
+4. Open `http://localhost:4173` in your browser.
+
+### Option 2 — From Source
+
+Requires Node.js 18+.
+
+```bash
+git clone https://github.com/Nick-TheDev/Nick-Anim-Editor---Fivem.git
+cd Nick-Anim-Editor---Fivem
+npm install
+npm run dev
+```
+
+On Windows you can also double-click `start.bat` (installs dependencies automatically on first run and opens `http://localhost:5173`).
+
+Production build:
+
+```bash
+npm run build
+```
+
+## FiveM Usage
+
+1. Create or import a `.ycd` / `.ycd.xml` animation in the editor.
+2. Click **Esporta FiveM-ready** in the right sidebar, choose dictionary and clip names, and download the `.zip`.
+3. Extract the folder into your server's `resources/` directory and add `ensure <resource_name>` to `server.cfg`.
+
 ## Features
 
 - **Skeleton & Peds**: `MP_M` and `MP_F` humanoid rigs based on the GTA V `mp_m_freemode_01` bone hierarchy (with finger joints) plus a `Dog` quadruped rig. Supports two simultaneous peds (`Ped A` / `Ped B`) for paired or synced animations.
@@ -26,23 +60,6 @@ Built with React, TypeScript, and Three.js on top of the Rockstar `mp_m_freemode
 | `Shift + X / Y / Z` | Lock transform axis |
 | `Space` | Play / Pause |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
-
-## Development
-
-Requires Node.js 18+.
-
-```bash
-git clone https://github.com/Nick-TheDev/Nick-Anim-Editor---Fivem.git
-cd Nick-Anim-Editor---Fivem
-npm install
-npm run dev
-```
-
-Production build:
-
-```bash
-npm run build
-```
 
 ## Architecture
 
