@@ -21,10 +21,12 @@ function readCString(bytes: Uint8Array, offset: number, maxLen = 256): string {
 }
 
 function readBitsLSB(bytes: Uint8Array, byteStart: number, bitOffset: number, count: number): number {
+  if (count <= 0 || count > 32) return 0;
   let val = 0;
   for (let i = 0; i < count; i++) {
     const b = bitOffset + i;
     const byteIdx = byteStart + (b >> 3);
+    if (byteIdx >= bytes.length) break;
     const bit = (bytes[byteIdx] >> (b & 7)) & 1;
     val |= bit << i;
   }
@@ -112,21 +114,44 @@ function parseRsc7Ycd(
   };
 
   const clipNameByAnimOff = new Map<number, string>();
-  const clipMetaByAnimOff = new Map<number, { duration: number; name: string }>();
+  const clipMetaByAnimOff = new Map<number, { duration: number; name: string; primary?: boolean }>();
 
   for (const entry of collectMapEntries(clipBucketsPtr, clipBucketCount)) {
     const clipPtr = entry.dataPtr;
     if (clipPtr + 0x64 > dec.length) continue;
+    const clipType = dec[clipPtr + 0x10];
     const namePtr = readPtr(view, clipPtr + 0x18);
-    const animPtr = readPtr(view, clipPtr + 0x50);
-    const duration = view.getFloat32(clipPtr + 0x5c, true);
     let cName = '';
     if (namePtr !== null && namePtr < dec.length) {
-      cName = readCString(dec, namePtr).replace(/_clip$/i, '');
+      cName = readCString(dec, namePtr)
+        .replace(/^pack:\//i, '')
+        .replace(/_clip$/i, '')
+        .replace(/\.clip$/i, '');
     }
-    if (animPtr !== null) {
-      if (cName) clipNameByAnimOff.set(animPtr, cName);
-      clipMetaByAnimOff.set(animPtr, { duration, name: cName });
+
+    if (clipType === 2) {
+      const itemsPtr = readPtr(view, clipPtr + 0x50);
+      const itemCount = view.getUint16(clipPtr + 0x58, true);
+      const duration = view.getFloat32(clipPtr + 0x60, true);
+      if (itemsPtr !== null) {
+        for (let i = 0; i < Math.min(itemCount, 64); i++) {
+          const itemOff = itemsPtr + i * 24;
+          if (itemOff + 24 > dec.length) break;
+          const animPtr = readPtr(view, itemOff + 0x10);
+          if (animPtr !== null) {
+            const label = i === 0 ? cName : `${cName}_${i + 1}`;
+            if (label && !clipNameByAnimOff.has(animPtr)) clipNameByAnimOff.set(animPtr, label);
+            if (!clipMetaByAnimOff.has(animPtr)) clipMetaByAnimOff.set(animPtr, { duration, name: label, primary: i === 0 });
+          }
+        }
+      }
+    } else {
+      const animPtr = readPtr(view, clipPtr + 0x50);
+      const duration = view.getFloat32(clipPtr + 0x5c, true);
+      if (animPtr !== null) {
+        if (cName) clipNameByAnimOff.set(animPtr, cName);
+        clipMetaByAnimOff.set(animPtr, { duration, name: cName, primary: true });
+      }
     }
   }
 
@@ -139,6 +164,7 @@ function parseRsc7Ycd(
   }
 
   const clips: AnimationClip[] = [];
+  const clipScores = new WeakMap<AnimationClip, number>();
 
   for (let aIdx = 0; aIdx < animOffsets.length; aIdx++) {
     const animOff = animOffsets[aIdx];
@@ -152,7 +178,7 @@ function parseRsc7Ycd(
     const boneIdsPtr = readPtr(view, animOff + 0x50);
     const boneIdsCount = view.getUint16(animOff + 0x58, true);
 
-    if (seqListPtr === null || boneIdsPtr === null || seqCount === 0 || boneIdsCount === 0) {
+    if (seqListPtr === null || boneIdsPtr === null || seqCount === 0 || boneIdsCount === 0 || boneIdsCount > 1024) {
       warnings.push(`Animazione #${aIdx + 1}: sequenze o bone ID mancanti.`);
       continue;
     }
@@ -179,39 +205,49 @@ function parseRsc7Ycd(
       const frameDataStart = seqOff + 0x20 + channelDataRel;
       const idxTableOff = frameDataStart + seqFrames * frameStride;
 
-      if (idxTableOff + 0x1a > dec.length) {
+      if (seqFrames > 20000 || idxTableOff + 0x12 > dec.length) {
         warnings.push(`Sequenza ${sIdx} fuori dai limiti.`);
         continue;
       }
 
-      const nVec3 = view.getUint16(idxTableOff + 0x00, true);
-      const nStatic = view.getUint16(idxTableOff + 0x04, true);
-      const nQuant = view.getUint16(idxTableOff + 0x08, true);
-      const nIndir = view.getUint16(idxTableOff + 0x0a, true);
+      const hdr = Array.from({ length: 9 }, (_, i) => view.getUint16(idxTableOff + i * 2, true));
       const totalCh = boneIdsCount * 4;
 
       const pad4 = (n: number) => Math.ceil(n / 4) * 4;
       let cursor = idxTableOff + 0x12;
 
-      const vec3Idx: number[] = [];
-      for (let i = 0; i < nVec3; i++) vec3Idx.push(view.getUint16(cursor + i * 2, true));
-      cursor += pad4(nVec3) * 2;
+      const readIdxList = (count: number): number[] => {
+        const list: number[] = [];
+        const padded = pad4(count);
+        if (cursor + padded * 2 > dec.length) return list;
+        for (let i = 0; i < count; i++) list.push(view.getUint16(cursor + i * 2, true));
+        cursor += padded * 2;
+        return list;
+      };
 
-      const staticIdx: number[] = [];
-      for (let i = 0; i < nStatic; i++) staticIdx.push(view.getUint16(cursor + i * 2, true));
-      cursor += pad4(nStatic) * 2;
-
-      const quantIdx: number[] = [];
-      for (let i = 0; i < nQuant; i++) quantIdx.push(view.getUint16(cursor + i * 2, true));
-      cursor += pad4(nQuant) * 2;
-
-      const indirIdx: number[] = [];
-      for (let i = 0; i < nIndir; i++) indirIdx.push(view.getUint16(cursor + i * 2, true));
+      const vec3AIdx = readIdxList(hdr[0]);
+      const vec3BIdx = readIdxList(hdr[1]);
+      const staticIdx = readIdxList(hdr[2]);
+      const rawIdx = readIdxList(hdr[3]);
+      const quantIdx = readIdxList(hdr[4]);
+      const indirIdx = readIdxList(hdr[5]);
+      const linearIdx = readIdxList(hdr[6]);
+      const reconIdx = readIdxList(hdr[7]);
 
       let defCursor = seqOff + 0x20;
-      const vec3Vals: Array<[number, number, number]> = [];
-      for (let i = 0; i < nVec3; i++) {
-        vec3Vals.push([
+      const vec3AVals: Array<[number, number, number]> = [];
+      for (let i = 0; i < vec3AIdx.length && defCursor + 12 <= frameDataStart; i++) {
+        vec3AVals.push([
+          view.getFloat32(defCursor, true),
+          view.getFloat32(defCursor + 4, true),
+          view.getFloat32(defCursor + 8, true),
+        ]);
+        defCursor += 12;
+      }
+
+      const vec3BVals: Array<[number, number, number]> = [];
+      for (let i = 0; i < vec3BIdx.length && defCursor + 12 <= frameDataStart; i++) {
+        vec3BVals.push([
           view.getFloat32(defCursor, true),
           view.getFloat32(defCursor + 4, true),
           view.getFloat32(defCursor + 8, true),
@@ -220,15 +256,22 @@ function parseRsc7Ycd(
       }
 
       const staticVals: number[] = [];
-      for (let i = 0; i < nStatic; i++) {
+      for (let i = 0; i < staticIdx.length && defCursor + 4 <= frameDataStart; i++) {
         staticVals.push(view.getFloat32(defCursor, true));
         defCursor += 4;
       }
 
+      const rawVals: number[] = [];
+      for (let i = 0; i < rawIdx.length && defCursor + seqFrames * 4 <= frameDataStart; i++) {
+        rawVals.push(view.getFloat32(defCursor, true));
+        defCursor += seqFrames * 4;
+      }
+
       const quantDefs: Array<{ bits: number; quantum: number; offset: number }> = [];
-      for (let i = 0; i < nQuant; i++) {
+      for (let i = 0; i < quantIdx.length && defCursor + 12 <= frameDataStart; i++) {
+        const bits = view.getUint32(defCursor, true);
         quantDefs.push({
-          bits: view.getUint32(defCursor, true),
+          bits: bits <= 32 ? bits : 0,
           quantum: view.getFloat32(defCursor + 4, true),
           offset: view.getFloat32(defCursor + 8, true),
         });
@@ -243,52 +286,102 @@ function parseRsc7Ycd(
         offset: number;
         palBytes: Uint8Array;
       }> = [];
-      for (let i = 0; i < nIndir; i++) {
+      for (let i = 0; i < indirIdx.length && defCursor + 20 <= frameDataStart; i++) {
         const f0 = view.getUint32(defCursor, true);
         const f1 = view.getUint32(defCursor + 4, true);
         const words = view.getUint32(defCursor + 8, true);
         const quantum = view.getFloat32(defCursor + 12, true);
         const offset = view.getFloat32(defCursor + 16, true);
-        const palBytes = dec.subarray(defCursor + 20, defCursor + 20 + words * 4);
+        const byteLen = words * 4;
+        if (defCursor + 20 + byteLen > frameDataStart) break;
+        const palBytes = dec.subarray(defCursor + 20, defCursor + 20 + byteLen);
         indirDefs.push({ f0, f1, words, quantum, offset, palBytes });
-        defCursor += 20 + words * 4;
+        defCursor += 20 + byteLen;
+      }
+
+      const linearVals: number[] = [];
+      for (let i = 0; i < linearIdx.length && defCursor + 16 <= frameDataStart; i++) {
+        const words = view.getUint32(defCursor, true);
+        const b0 = dec[defCursor + 4];
+        const q = view.getFloat32(defCursor + 8, true);
+        const off = view.getFloat32(defCursor + 12, true);
+        const blockBytes = words * 4;
+        if (words < 4 || defCursor + blockBytes > frameDataStart) break;
+        const initRaw = b0 <= 8 && defCursor + 17 < defCursor + blockBytes ? dec[defCursor + 17] : 1 << Math.max(0, Math.min(16, b0 - 1));
+        linearVals.push(off + initRaw * q);
+        defCursor += blockBytes;
       }
 
       const chVal = new Float64Array(totalCh);
+      const reconBones = new Set<number>();
+      for (const r of reconIdx) reconBones.add(r >> 2);
 
       for (let f = 0; f < seqFrames; f++) {
         chVal.fill(0);
-        for (let i = 0; i < nVec3; i++) {
-          const baseCh = vec3Idx[i];
-          chVal[baseCh] = vec3Vals[i][0];
-          chVal[baseCh + 1] = vec3Vals[i][1];
-          chVal[baseCh + 2] = vec3Vals[i][2];
+        for (let i = 0; i < vec3AVals.length; i++) {
+          const baseCh = vec3AIdx[i];
+          if (baseCh + 2 < totalCh) {
+            chVal[baseCh] = vec3AVals[i][0];
+            chVal[baseCh + 1] = vec3AVals[i][1];
+            chVal[baseCh + 2] = vec3AVals[i][2];
+          }
         }
-        for (let i = 0; i < nStatic; i++) {
-          chVal[staticIdx[i]] = staticVals[i];
+        for (let i = 0; i < vec3BVals.length; i++) {
+          const baseCh = vec3BIdx[i];
+          if (baseCh + 2 < totalCh) {
+            chVal[baseCh] = vec3BVals[i][0];
+            chVal[baseCh + 1] = vec3BVals[i][1];
+            chVal[baseCh + 2] = vec3BVals[i][2];
+          }
+        }
+        for (let i = 0; i < staticVals.length; i++) {
+          if (staticIdx[i] < totalCh) chVal[staticIdx[i]] = staticVals[i];
+        }
+        for (let i = 0; i < rawVals.length; i++) {
+          if (rawIdx[i] < totalCh) chVal[rawIdx[i]] = rawVals[i];
+        }
+        for (let i = 0; i < linearVals.length; i++) {
+          if (linearIdx[i] < totalCh) chVal[linearIdx[i]] = linearVals[i];
         }
 
         const fStart = frameDataStart + f * frameStride;
         let bitPos = 0;
 
-        for (let i = 0; i < nQuant; i++) {
+        for (let i = 0; i < quantDefs.length; i++) {
           const q = quantDefs[i];
           const iv = readBitsLSB(dec, fStart, bitPos, q.bits);
           bitPos += q.bits;
-          chVal[quantIdx[i]] = q.offset + iv * q.quantum;
+          if (quantIdx[i] < totalCh) chVal[quantIdx[i]] = q.offset + iv * q.quantum;
         }
 
-        for (let i = 0; i < nIndir; i++) {
+        for (let i = 0; i < indirDefs.length; i++) {
           const iq = indirDefs[i];
           const palIdx = readBitsLSB(dec, fStart, bitPos, iq.f0);
           bitPos += iq.f0;
           const iv = readBitsLSB(iq.palBytes, 0, palIdx * iq.f1, iq.f1);
-          chVal[indirIdx[i]] = iq.offset + iv * iq.quantum;
+          if (indirIdx[i] < totalCh) chVal[indirIdx[i]] = iq.offset + iv * iq.quantum;
+        }
+
+        for (const r of reconIdx) {
+          const base = (r >> 2) * 4;
+          const comp = r & 3;
+          if (base + 3 >= totalCh) continue;
+          const a0 = chVal[base];
+          const a1 = chVal[base + 1];
+          const a2 = chVal[base + 2];
+          const m = Math.sqrt(Math.max(0, 1 - (a0 * a0 + a1 * a1 + a2 * a2)));
+          const vals = [a0, a1, a2];
+          vals.splice(comp, 0, m);
+          chVal[base] = vals[0];
+          chVal[base + 1] = vals[1];
+          chVal[base + 2] = vals[2];
+          chVal[base + 3] = vals[3];
         }
 
         const pose = createRestPoseBones(model);
         const rootPos: [number, number, number] = [0, 0, 0];
         let hasRootPos = false;
+        let hasRootRot = false;
 
         for (let b = 0; b < boneIdsCount; b++) {
           const { boneId, track } = boneIds[b];
@@ -296,21 +389,29 @@ function parseRsc7Ycd(
           if (!boneDef) continue;
 
           if (track === 0 && boneId === 0) {
-            rootPos[0] = chVal[b * 4];
-            rootPos[1] = chVal[b * 4 + 1];
-            rootPos[2] = chVal[b * 4 + 2];
-            hasRootPos = true;
+            if (!hasRootPos) {
+              rootPos[0] = chVal[b * 4];
+              rootPos[1] = chVal[b * 4 + 1];
+              rootPos[2] = chVal[b * 4 + 2];
+              hasRootPos = true;
+            }
           } else if (track === 1) {
+            if (boneId === 0 && hasRootRot) continue;
             const x = chVal[b * 4];
             const y = chVal[b * 4 + 1];
             const z = chVal[b * 4 + 2];
-            const w = chVal[b * 4 + 3];
+            let w = chVal[b * 4 + 3];
+            if (!reconBones.has(b) && w === 0) {
+              const sq = x * x + y * y + z * z;
+              if (sq <= 1.0001) w = Math.sqrt(Math.max(0, 1 - sq));
+            }
             const norm = Math.hypot(x, y, z, w);
             if (norm > 0.001) {
               pose[boneDef.name] = {
                 ...(pose[boneDef.name] ?? {}),
                 rot: [x / norm, y / norm, z / norm, w / norm],
               };
+              if (boneId === 0) hasRootRot = true;
             }
           }
         }
@@ -341,7 +442,7 @@ function parseRsc7Ycd(
       meta?.name ||
       (aIdx === 0 ? dictName : `${dictName}_${aIdx + 1}`);
 
-    clips.push({
+    const clipObj: AnimationClip = {
       name: clipName,
       dictName,
       fps: estimatedFps,
@@ -349,9 +450,12 @@ function parseRsc7Ycd(
       totalFrames: Math.max(1, totalFrames),
       looped,
       keyframes,
-    });
+    };
+    clipScores.set(clipObj, (meta?.primary ? 100000 : 0) + boneIdsCount * 100 + totalFrames);
+    clips.push(clipObj);
   }
 
+  clips.sort((a, b) => (clipScores.get(b) ?? 0) - (clipScores.get(a) ?? 0));
   return { clips, warnings };
 }
 
