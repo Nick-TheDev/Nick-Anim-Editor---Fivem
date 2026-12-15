@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type * as THREE from 'three';
+import * as THREE from 'three';
 import type {
   AnimationClip,
   BoneTransform,
@@ -9,7 +9,7 @@ import type {
   ReferenceMeshItem,
   SavedPose,
 } from './types/animation';
-import { createTPoseBones, sampleClipAtFrame } from './engine/gtaBones';
+import { createTPoseBones, getBoneMap, sampleClipAtFrame } from './engine/gtaBones';
 import { PRESET_ANIMATIONS, type PresetEntry } from './engine/presets';
 import { parseYcdFile } from './engine/ycdParser';
 import { exportFiveMResourceZip, exportYcdBinary } from './engine/ycdWriter';
@@ -248,6 +248,79 @@ export function App() {
     showToast(`Keyframe rimosso al frame ${f}`);
   }, [activePedId, currentFrame, pushUndo, resyncPosesAtFrame, showToast]);
 
+  const handlePropagateBones = useCallback(() => {
+    if (selectedBones.length === 0) return;
+    const f = Math.round(currentFrame);
+    const pose = livePoses[activePedId];
+    const targetBones = new Set(selectedBones);
+    if (settings.mirrorEditing) {
+      const bMap = getBoneMap(activePed.model);
+      for (const b of selectedBones) {
+        const pair = bMap.get(b)?.mirrorPair;
+        if (pair) targetBones.add(pair);
+      }
+    }
+
+    let updatedCount = 0;
+    setPeds((prev) => {
+      pushUndo(prev, f);
+      return prev.map((p) => {
+        if (p.id !== activePedId) return p;
+        const kfs = p.clip.keyframes.map((k) => ({ frame: k.frame, bones: structuredClone(k.bones) }));
+        let curIdx = kfs.findIndex((k) => Math.round(k.frame) === f);
+        if (curIdx >= 0) {
+          kfs[curIdx] = { frame: f, bones: structuredClone(pose) };
+        } else {
+          kfs.push({ frame: f, bones: structuredClone(pose) });
+          kfs.sort((a, b) => a.frame - b.frame);
+          curIdx = kfs.findIndex((k) => Math.round(k.frame) === f);
+        }
+        updatedCount = kfs.length;
+        if (kfs.length < 2) return { ...p, clip: { ...p.clip, keyframes: kfs } };
+
+        const neighborIdx = curIdx + 1 < kfs.length ? curIdx + 1 : curIdx - 1;
+        const frameDist = Math.abs(kfs[neighborIdx].frame - kfs[curIdx].frame);
+
+        for (const bName of targetBones) {
+          const targetT = pose[bName];
+          if (!targetT) continue;
+          const qTarget = new THREE.Quaternion(...targetT.rot).normalize();
+          const nRot = kfs[neighborIdx].bones[bName]?.rot;
+          let deltaQ: THREE.Quaternion | null = null;
+
+          if (frameDist <= 3 && nRot) {
+            const qNeighbor = new THREE.Quaternion(...nRot).normalize();
+            const dot = qTarget.dot(qNeighbor);
+            if (dot < 0) qNeighbor.set(-qNeighbor.x, -qNeighbor.y, -qNeighbor.z, -qNeighbor.w);
+            if (qTarget.angleTo(qNeighbor) > 0.015) {
+              deltaQ = qNeighbor.clone().invert().multiply(qTarget).normalize();
+            }
+          }
+
+          for (let i = 0; i < kfs.length; i++) {
+            if (i === curIdx) continue;
+            if (deltaQ && kfs[i].bones[bName]?.rot) {
+              const qi = new THREE.Quaternion(...kfs[i].bones[bName].rot).normalize();
+              const qNew = qi.multiply(deltaQ).normalize();
+              kfs[i].bones[bName] = {
+                ...kfs[i].bones[bName],
+                rot: [qNew.x, qNew.y, qNew.z, qNew.w],
+              };
+            } else {
+              kfs[i].bones[bName] = structuredClone(targetT);
+            }
+          }
+        }
+
+        return { ...p, clip: { ...p.clip, keyframes: kfs } };
+      });
+    });
+
+    const names = Array.from(targetBones);
+    const label = names.length > 1 ? `${names[0]} (+${names.length - 1})` : names[0];
+    showToast(`Propagato ${label} su tutti i ${Math.max(updatedCount, activePed.clip.keyframes.length)} keyframe`);
+  }, [activePed.clip.keyframes.length, activePed.model, activePedId, currentFrame, livePoses, pushUndo, selectedBones, settings.mirrorEditing, showToast]);
+
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
     const prevEntry = undoStack[undoStack.length - 1];
@@ -457,6 +530,7 @@ export function App() {
             currentFrame={currentFrame}
             isPlaying={isPlaying}
             hasCopiedPose={copiedPose !== null}
+            selectedBonesCount={selectedBones.length}
             canUndo={undoStack.length > 0}
             canRedo={redoStack.length > 0}
             settings={settings}
@@ -475,6 +549,7 @@ export function App() {
             }
             onAddKeyframe={handleAddKeyframe}
             onDeleteKeyframe={handleDeleteKeyframe}
+            onPropagateBones={handlePropagateBones}
             onCopyPose={() => {
               setCopiedPose(structuredClone(livePoses[activePedId]));
               showToast('Posa copiata');

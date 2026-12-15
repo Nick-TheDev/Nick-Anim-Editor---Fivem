@@ -2,6 +2,7 @@ import React, { useRef } from 'react';
 import {
   ClipboardCopy,
   ClipboardPaste,
+  CopyCheck,
   FilePlus2,
   Move,
   Pause,
@@ -21,6 +22,7 @@ interface TimelineProps {
   currentFrame: number;
   isPlaying: boolean;
   hasCopiedPose: boolean;
+  selectedBonesCount: number;
   canUndo: boolean;
   canRedo: boolean;
   settings: EditorSettings;
@@ -30,6 +32,7 @@ interface TimelineProps {
   onToggleLoop: () => void;
   onAddKeyframe: () => void;
   onDeleteKeyframe: () => void;
+  onPropagateBones: () => void;
   onCopyPose: () => void;
   onPastePose: () => void;
   onNewAnimation: () => void;
@@ -45,6 +48,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   currentFrame,
   isPlaying,
   hasCopiedPose,
+  selectedBonesCount,
   canUndo,
   canRedo,
   settings,
@@ -54,6 +58,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   onToggleLoop,
   onAddKeyframe,
   onDeleteKeyframe,
+  onPropagateBones,
   onCopyPose,
   onPastePose,
   onNewAnimation,
@@ -129,6 +134,17 @@ export const Timeline: React.FC<TimelineProps> = ({
             className="flex items-center gap-1 px-2.5 py-1 rounded bg-[#2f4bc4] hover:bg-[#3b5bdb] text-white text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
           >
             + KF
+          </button>
+
+          <button
+            type="button"
+            onClick={onPropagateBones}
+            disabled={clip.keyframes.length < 2 || selectedBonesCount === 0}
+            title="Duplica la modifica dell'osso selezionato su tutti i keyframe (mantenendo il movimento)"
+            className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800/90 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none text-sky-300 border border-slate-700/80 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <CopyCheck className="w-3.5 h-3.5" />
+            Tutti KF
           </button>
 
           <IconBtn onClick={onCopyPose} title="Copia posa corrente">
