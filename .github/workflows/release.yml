@@ -27,15 +27,81 @@ jobs:
           mkdir -p release-pkg
           cp -r dist/* release-pkg/
 
+          cat << 'EOF' > release-pkg/serve.mjs
+          import http from 'node:http';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { fileURLToPath } from 'node:url';
+          import { exec } from 'node:child_process';
+
+          const root = path.dirname(fileURLToPath(import.meta.url));
+          const mimeTypes = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8',
+            '.mjs': 'application/javascript; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.svg': 'image/svg+xml',
+            '.ico': 'image/x-icon',
+            '.wasm': 'application/wasm',
+          };
+
+          const server = http.createServer((req, res) => {
+            const urlPath = (req.url || '/').split('?')[0];
+            const relPath = decodeURIComponent(urlPath === '/' ? '/index.html' : urlPath);
+            let filePath = path.join(root, relPath);
+
+            if (!filePath.startsWith(root)) {
+              res.writeHead(403);
+              res.end('Forbidden');
+              return;
+            }
+
+            if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+              filePath = path.join(root, 'index.html');
+            }
+
+            const ext = path.extname(filePath).toLowerCase();
+            res.writeHead(200, { 'Content-Type': mimeTypes[ext] || 'application/octet-stream' });
+            fs.createReadStream(filePath).pipe(res);
+          });
+
+          let port = 4173;
+          server.on('error', (err) => {
+            if (err && err.code === 'EADDRINUSE' && port < 4185) {
+              port += 1;
+              server.listen(port, '127.0.0.1');
+            } else {
+              console.error(err);
+              process.exit(1);
+            }
+          });
+
+          server.listen(port, '127.0.0.1', () => {
+            const url = `http://localhost:${port}`;
+            console.log(`Nick Anim Editor running at ${url}`);
+            const cmd =
+              process.platform === 'win32'
+                ? `start "" "${url}"`
+                : process.platform === 'darwin'
+                  ? `open "${url}"`
+                  : `xdg-open "${url}"`;
+            exec(cmd);
+          });
+          EOF
+
           cat << 'EOF' > release-pkg/RUN.bat
           @echo off
           setlocal
           cd /d "%~dp0"
 
-          npx --version >nul 2>nul
+          where node >nul 2>nul
           if %errorlevel%==0 (
-            start "" http://localhost:4173
-            call npx -y serve -s . -l 4173
+            node "%~dp0serve.mjs"
+            if errorlevel 1 pause
             exit /b 0
           )
 
@@ -54,14 +120,13 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           cd "$(dirname "$0")"
-          if command -v python3 >/dev/null 2>&1; then
+          if command -v node >/dev/null 2>&1; then
+            node "$(dirname "$0")/serve.mjs"
+          elif command -v python3 >/dev/null 2>&1; then
             (sleep 1 && (command -v xdg-open >/dev/null && xdg-open http://localhost:4173 || command -v open >/dev/null && open http://localhost:4173 || true)) &
             python3 -m http.server 4173
-          elif command -v npx >/dev/null 2>&1; then
-            (sleep 1 && (command -v xdg-open >/dev/null && xdg-open http://localhost:4173 || command -v open >/dev/null && open http://localhost:4173 || true)) &
-            npx -y serve -s . -l 4173
           else
-            echo "Install Python 3 or Node.js to start the local server on http://localhost:4173"
+            echo "Install Node.js or Python 3 to start the local server on http://localhost:4173"
             exit 1
           fi
           EOF
