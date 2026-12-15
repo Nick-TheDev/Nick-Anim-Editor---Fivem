@@ -134,7 +134,7 @@ jobs:
 
           (cd release-pkg && zip -r "../Nick-Anim-Editor-${GITHUB_REF_NAME}.zip" .)
 
-      - name: Create GitHub Release
+      - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -164,6 +164,10 @@ jobs:
           - Export binario `.ycd` compatibile con CodeWalker / FiveM oppure pacchetto ZIP risorsa FiveM (`fxmanifest.lua`, `client.lua`, `stream/*.ycd`).
           NOTES
 
-          gh release create "$TAG" "$ARCHIVE" \
-            --title "Nick Anim Editor ${TAG}" \
-            --notes-file release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARCHIVE" --clobber
+          else
+            gh release create "$TAG" "$ARCHIVE" \
+              --title "Nick Anim Editor ${TAG}" \
+              --notes-file release-notes.md
+          fi
