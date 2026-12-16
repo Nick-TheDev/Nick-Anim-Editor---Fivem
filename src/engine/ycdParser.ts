@@ -459,6 +459,35 @@ function parseRsc7Ycd(
   return { clips, warnings };
 }
 
+function evalXmlFloatChannel(ch: Element, numFrames: number): number[] | null {
+  const typeAttr = ch.querySelector('Type')?.getAttribute('value')?.trim() ?? '';
+  if (typeAttr === 'StaticFloat') {
+    const val = Number(ch.querySelector('Value')?.getAttribute('value') ?? 0);
+    return new Array(numFrames).fill(Number.isFinite(val) ? val : 0);
+  }
+  const valuesText = ch.querySelector('Values')?.textContent?.trim();
+  if (!valuesText) return null;
+  const nums = valuesText.split(/\s+/).map(Number).filter((n) => Number.isFinite(n));
+  if (nums.length === 0) return null;
+  if (typeAttr === 'IndirectQuantizeFloat') {
+    const frameText = ch.querySelector('Frames')?.textContent?.trim();
+    if (frameText) {
+      const idxs = frameText.split(/\s+/).map(Number);
+      const out = new Array(numFrames);
+      for (let f = 0; f < numFrames; f++) {
+        const idx = idxs[f % idxs.length] ?? 0;
+        out[f] = nums[idx] ?? nums[0];
+      }
+      return out;
+    }
+  }
+  const out = new Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    out[f] = nums[f < nums.length ? f : nums.length - 1];
+  }
+  return out;
+}
+
 function parseYcdXml(
   xmlText: string,
   fileName: string,
@@ -466,10 +495,33 @@ function parseYcdXml(
 ): ParsedYcdResult {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
-  const dictName = fileName.replace(/\.(ycd|xml)$/i, '') || 'xml_dict';
+  const parseErr = doc.querySelector('parsererror');
+  if (parseErr) {
+    throw new Error('File .ycd.xml non valido o malformato.');
+  }
+
+  const dictName = fileName.replace(/\.(ycd\.xml|ycd|xml)$/i, '') || 'xml_dict';
   const animNodes = Array.from(doc.querySelectorAll('Animations > Item'));
   if (animNodes.length === 0) {
     throw new Error('Nessun nodo <Animations><Item> trovato nel file .ycd.xml.');
+  }
+
+  const clipNodes = Array.from(doc.querySelectorAll('Clips > Item'));
+  const clipByAnimHash = new Map<string, { name: string; duration?: number }>();
+  for (const cn of clipNodes) {
+    const rawName = (cn.querySelector('Name')?.textContent ?? '').trim();
+    const shortName =
+      rawName.replace(/^pack:\//i, '').replace(/\.clip$/i, '').trim() ||
+      (cn.querySelector('Hash')?.textContent ?? '').trim();
+    const aHash = (cn.querySelector('AnimationHash')?.textContent ?? '').trim().toLowerCase();
+    const startT = Number(cn.querySelector('StartTime')?.getAttribute('value') ?? 0);
+    const endT = Number(cn.querySelector('EndTime')?.getAttribute('value') ?? NaN);
+    if (aHash && shortName) {
+      clipByAnimHash.set(aHash, {
+        name: shortName,
+        duration: Number.isFinite(endT) ? Math.max(0.033, endT - startT) : undefined,
+      });
+    }
   }
 
   const clips: AnimationClip[] = [];
@@ -478,54 +530,142 @@ function parseYcdXml(
 
   for (let i = 0; i < animNodes.length; i++) {
     const anim = animNodes[i];
-    const framesAttr = Number(anim.querySelector('Frames')?.getAttribute('value') ?? 60);
-    const duration = Number(anim.querySelector('Duration')?.getAttribute('value') ?? 2.0);
-    const fps = Math.max(15, Math.round(framesAttr / Math.max(0.1, duration)));
+    const animHash = (anim.querySelector('Hash')?.textContent ?? '').trim().toLowerCase();
+    const clipMeta = animHash ? clipByAnimHash.get(animHash) : undefined;
+    const totalFrames = Math.max(
+      2,
+      Number(
+        anim.querySelector('FrameCount')?.getAttribute('value') ??
+          anim.querySelector('Frames')?.getAttribute('value') ??
+          60
+      )
+    );
+    const duration = Math.max(
+      0.033,
+      Number(anim.querySelector('Duration')?.getAttribute('value') ?? clipMeta?.duration ?? 2.0)
+    );
+    const fps = Math.max(15, Math.min(120, Math.round((totalFrames - 1) / Math.max(0.033, duration))));
 
     const boneIds = Array.from(anim.querySelectorAll('BoneIds > Item')).map((el) => ({
       boneId: Number(el.querySelector('BoneId')?.getAttribute('value') ?? 0),
       track: Number(el.querySelector('Track')?.getAttribute('value') ?? 1),
     }));
 
-    const frameMap = new Map<number, Record<string, BoneTransform>>();
+    const framePoses: Record<string, BoneTransform>[] = Array.from({ length: totalFrames }, () =>
+      createRestPoseBones(model)
+    );
+
+    const seqFrameLimit = Number(anim.querySelector('SequenceFrameLimit')?.getAttribute('value') ?? totalFrames + 1);
     const seqItems = Array.from(anim.querySelectorAll('Sequences > Item'));
-    for (const seq of seqItems) {
-      const channels = Array.from(seq.querySelectorAll('Channels > Item'));
-      channels.forEach((ch, idx) => {
-        const boneEntry = boneIds[idx];
-        if (!boneEntry) return;
-        const bName = skeletonById.get(boneEntry.boneId);
-        if (!bName) return;
-        const valText = ch.querySelector('Values')?.textContent?.trim();
-        if (!valText) return;
-        const lines = valText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        lines.forEach((line, fIdx) => {
-          const parts = line.split(/[\s,]+/).map(Number);
-          if (!frameMap.has(fIdx)) frameMap.set(fIdx, createRestPoseBones(model));
-          const pose = frameMap.get(fIdx)!;
-          if (boneEntry.track === 0 && bName === 'SKEL_ROOT' && parts.length >= 3) {
-            pose[bName] = { ...(pose[bName] ?? { rot: [0, 0, 0, 1] }), pos: [parts[0], parts[1], parts[2]] };
-          } else if (boneEntry.track === 1 && parts.length >= 4) {
-            pose[bName] = { ...(pose[bName] ?? {}), rot: [parts[0], parts[1], parts[2], parts[3]] };
+    let frameOffsetBase = 0;
+    for (let seqIdx = 0; seqIdx < seqItems.length; seqIdx++) {
+      const seq = seqItems[seqIdx];
+      const seqFrames = Math.max(
+        1,
+        Number(
+          seq.querySelector('FrameCount')?.getAttribute('value') ??
+            seq.querySelector('NumFrames')?.getAttribute('value') ??
+            totalFrames
+        )
+      );
+      const seqDataItems = Array.from(seq.querySelectorAll('SequenceData > Item'));
+
+      if (seqDataItems.length > 0) {
+        seqDataItems.forEach((seqData, boneIdx) => {
+          const boneEntry = boneIds[boneIdx];
+          if (!boneEntry) return;
+          const bName = boneEntry.boneId === 0 ? 'SKEL_ROOT' : skeletonById.get(boneEntry.boneId);
+          if (!bName || (boneEntry.track !== 0 && boneEntry.track !== 1)) return;
+
+          const channels = Array.from(seqData.querySelectorAll('Channels > Item'));
+          if (channels.length === 0) return;
+
+          const firstType = channels[0].querySelector('Type')?.getAttribute('value')?.trim() ?? '';
+          if (channels.length === 1 && firstType === 'StaticVector3') {
+            const vEl = channels[0].querySelector('Value');
+            const x = Number(vEl?.getAttribute('x') ?? 0);
+            const y = Number(vEl?.getAttribute('y') ?? 0);
+            const z = Number(vEl?.getAttribute('z') ?? 0);
+            for (let f = 0; f < seqFrames && frameOffsetBase + f < totalFrames; f++) {
+              const pose = framePoses[frameOffsetBase + f];
+              pose[bName] = { ...(pose[bName] ?? { rot: [0, 0, 0, 1] }), pos: [x, y, z] };
+            }
+            return;
+          }
+          if (channels.length === 1 && firstType === 'StaticQuaternion') {
+            const vEl = channels[0].querySelector('Value');
+            const x = Number(vEl?.getAttribute('x') ?? 0);
+            const y = Number(vEl?.getAttribute('y') ?? 0);
+            const z = Number(vEl?.getAttribute('z') ?? 0);
+            const w = Number(vEl?.getAttribute('w') ?? 1);
+            for (let f = 0; f < seqFrames && frameOffsetBase + f < totalFrames; f++) {
+              const pose = framePoses[frameOffsetBase + f];
+              pose[bName] = { ...(pose[bName] ?? {}), rot: [x, y, z, w] };
+            }
+            return;
+          }
+
+          const series = channels.map((ch) => evalXmlFloatChannel(ch, seqFrames));
+          for (let f = 0; f < seqFrames && frameOffsetBase + f < totalFrames; f++) {
+            const pose = framePoses[frameOffsetBase + f];
+            if (boneEntry.track === 0 && bName === 'SKEL_ROOT') {
+              pose[bName] = {
+                ...(pose[bName] ?? { rot: [0, 0, 0, 1] }),
+                pos: [series[0]?.[f] ?? 0, series[1]?.[f] ?? 0, series[2]?.[f] ?? 0],
+              };
+            } else if (boneEntry.track === 1) {
+              const x = series[0]?.[f] ?? 0;
+              const y = series[1]?.[f] ?? 0;
+              const z = series[2]?.[f] ?? 0;
+              const hasCachedW = channels.some((c) =>
+                (c.querySelector('Type')?.getAttribute('value') ?? '').startsWith('CachedQuaternion')
+              );
+              const w = hasCachedW
+                ? Math.sqrt(Math.max(0, 1 - (x * x + y * y + z * z)))
+                : (series[3]?.[f] ?? 1);
+              const len = Math.hypot(x, y, z, w) || 1;
+              pose[bName] = { ...(pose[bName] ?? {}), rot: [x / len, y / len, z / len, w / len] };
+            }
           }
         });
-      });
+      } else {
+        const legacyChannels = Array.from(seq.querySelectorAll('Channels > Item'));
+        legacyChannels.forEach((ch, idx) => {
+          const boneEntry = boneIds[idx];
+          if (!boneEntry) return;
+          const bName = boneEntry.boneId === 0 ? 'SKEL_ROOT' : skeletonById.get(boneEntry.boneId);
+          if (!bName) return;
+          const valText = ch.querySelector('Values')?.textContent?.trim();
+          if (!valText) return;
+          const lines = valText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          lines.forEach((line, fIdx) => {
+            const gIdx = frameOffsetBase + fIdx;
+            if (gIdx >= totalFrames) return;
+            const parts = line.split(/[\s,]+/).map(Number);
+            const pose = framePoses[gIdx];
+            if (boneEntry.track === 0 && bName === 'SKEL_ROOT' && parts.length >= 3) {
+              pose[bName] = { ...(pose[bName] ?? { rot: [0, 0, 0, 1] }), pos: [parts[0], parts[1], parts[2]] };
+            } else if (boneEntry.track === 1 && parts.length >= 4) {
+              pose[bName] = { ...(pose[bName] ?? {}), rot: [parts[0], parts[1], parts[2], parts[3]] };
+            }
+          });
+        });
+      }
+
+      const stepFrames =
+        seqIdx < seqItems.length - 1 && seqFrameLimit > 0 && seqFrames > seqFrameLimit
+          ? seqFrameLimit
+          : seqFrames;
+      frameOffsetBase += stepFrames;
     }
 
-    const keyframes: Keyframe[] = Array.from(frameMap.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([frame, bones]) => ({ frame, bones }));
-
-    if (keyframes.length === 0) {
-      keyframes.push({ frame: 0, bones: createRestPoseBones(model) });
-    }
-
+    const keyframes: Keyframe[] = framePoses.map((bones, frame) => ({ frame, bones }));
     clips.push({
-      name: i === 0 ? dictName : `${dictName}_${i + 1}`,
+      name: clipMeta?.name || (i === 0 ? dictName : `${dictName}_${i + 1}`),
       dictName,
       fps,
       duration,
-      totalFrames: framesAttr,
+      totalFrames,
       looped: true,
       keyframes,
     });

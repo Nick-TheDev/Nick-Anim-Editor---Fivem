@@ -12,7 +12,7 @@ import type {
 import { createTPoseBones, getBoneMap, sampleClipAtFrame } from './engine/gtaBones';
 import { PRESET_ANIMATIONS, type PresetEntry } from './engine/presets';
 import { parseYcdFile } from './engine/ycdParser';
-import { exportFiveMResourceZip, exportYcdBinary } from './engine/ycdWriter';
+import { exportFiveMResourceZip, exportYcdBinary, exportYcdXml } from './engine/ycdWriter';
 import { loadReferenceMeshFile } from './engine/ydrLoader';
 import { Viewport3D } from './components/Viewport3D';
 import { Sidebar } from './components/Sidebar';
@@ -494,6 +494,17 @@ export function App() {
     }
   };
 
+  const handleExportYcdXml = () => {
+    try {
+      const xml = exportYcdXml(activePed.clip, activePed.model);
+      const fileName = `${(activePed.clip.dictName || activePed.clip.name || 'animation').replace(/[^a-zA-Z0-9_-]/g, '_')}.ycd.xml`;
+      downloadBlob(new Blob([xml], { type: 'application/xml;charset=utf-8' }), fileName);
+      showToast(`Esportato ${fileName} — su CodeWalker deve finire esattamente con .ycd.xml`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Errore esportazione .ycd.xml', 'err');
+    }
+  };
+
   const handleExportFiveMZip = async (commandName: string) => {
     try {
       const blob = await exportFiveMResourceZip(activePed.clip, activePed.model, commandName);
@@ -617,6 +628,7 @@ export function App() {
           onOpenPresets={() => setShowPresets(true)}
           onImportYcd={handleImportYcd}
           onExportYcd={handleExportYcd}
+          onExportYcdXml={handleExportYcdXml}
           onExportFiveM={() => setShowFiveMModal(true)}
           onOpenTutorial={() => setShowTutorial(true)}
           onUpdateClipMeta={(patch) =>

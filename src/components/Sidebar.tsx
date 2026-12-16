@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   FileArchive,
+  FileCode2,
   HelpCircle,
   Play,
   Plus,
@@ -40,6 +41,7 @@ interface SidebarProps {
   onOpenPresets: () => void;
   onImportYcd: (file: File) => void;
   onExportYcd: () => void;
+  onExportYcdXml: () => void;
   onExportFiveM: () => void;
   onOpenTutorial: () => void;
   onUpdateClipMeta: (patch: { name?: string; dictName?: string }) => void;
@@ -64,6 +66,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenPresets,
   onImportYcd,
   onExportYcd,
+  onExportYcdXml,
   onExportFiveM,
   onOpenTutorial,
   onUpdateClipMeta,
@@ -385,7 +388,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <Upload className="w-3.5 h-3.5 text-slate-400" />
                 Importa YCD
               </button>
-              <div className="text-[10px] text-slate-500 mt-1">.ycd - tutti i keyframe</div>
+              <div className="text-[10px] text-slate-500 mt-1">.ycd / .ycd.xml - tutti i keyframe</div>
             </div>
           </div>
         </Section>
@@ -423,6 +426,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 Esporta .ycd
               </button>
               <div className="text-[10px] text-slate-500 mt-1">binario RSC7 pronto per /stream</div>
+            </div>
+
+            <div>
+              <button
+                type="button"
+                onClick={onExportYcdXml}
+                className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[#131826] hover:bg-[#1a2236] border border-slate-800 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
+              >
+                <FileCode2 className="w-3.5 h-3.5 text-slate-400" />
+                Esporta .ycd.xml
+              </button>
+              <div className="text-[10px] text-slate-500 mt-1">XML CodeWalker importabile</div>
             </div>
 
             <div>

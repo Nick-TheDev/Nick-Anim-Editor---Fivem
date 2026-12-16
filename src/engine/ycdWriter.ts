@@ -350,67 +350,160 @@ export function exportYcdBinary(clip: AnimationClip, model: PedModelType): Uint8
   return out;
 }
 
+function fmtFloat(v: number): string {
+  const clean = Math.abs(v) < 1e-8 ? 0 : Number(v.toFixed(8));
+  return Object.is(clean, -0) ? '0' : String(clean);
+}
+
+function escapeXml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function formatValuesArray(values: number[], indent: string): string {
+  const rows: string[] = [];
+  for (let i = 0; i < values.length; i += 10) {
+    rows.push(
+      indent +
+        values
+          .slice(i, i + 10)
+          .map(fmtFloat)
+          .join(' ')
+    );
+  }
+  return rows.join('\n');
+}
+
+/**
+ * Exports a CodeWalker-compatible .ycd.xml (ClipDictionary XML schema).
+ */
 export function exportYcdXml(clip: AnimationClip, model: PedModelType): string {
   const bones = SKELETONS[model];
   const totalFrames = Math.max(2, clip.totalFrames);
+  const duration = Math.max(0.033, clip.duration);
+
   const sampled: Record<string, BoneTransform>[] = [];
   for (let f = 0; f < totalFrames; f++) {
     sampled.push(sampleClipAtFrame(clip.keyframes, f, model));
   }
 
   const boneEntries = [
-    { boneId: 0, track: 0, name: 'SKEL_ROOT' },
-    ...bones.map((b) => ({ boneId: b.boneId, track: 1, name: b.name })),
-  ];
+    { boneId: 0, track: 0, boneName: 'SKEL_ROOT' },
+    ...bones.map((b) => ({ boneId: b.boneId, track: 1, boneName: b.name })),
+  ].sort((a, b) => a.track - b.track || a.boneId - b.boneId);
+
+  const seqFrameLimit =
+    totalFrames <= 255 ? Math.max(31, Math.ceil((totalFrames + 2) / 16) * 16 - 1) : 127;
+
+  const ranges: Array<{ start: number; end: number }> = [];
+  if (seqFrameLimit > totalFrames) {
+    ranges.push({ start: 0, end: totalFrames });
+  } else {
+    const numSeqs = Math.max(1, Math.ceil((totalFrames - 1) / seqFrameLimit));
+    for (let s = 0; s < numSeqs; s++) {
+      const start = s * seqFrameLimit;
+      const end =
+        s < numSeqs - 1 ? Math.min(totalFrames, start + seqFrameLimit + 1) : totalFrames;
+      ranges.push({ start, end });
+    }
+  }
+
+  const safeClipName = (clip.name || 'custom_anim').replace(/[^a-zA-Z0-9_.-]/g, '_');
+  const clipShortName = safeClipName.replace(/\.clip$/i, '');
+  const clipFullName = `pack:/${clipShortName}.clip`;
+  const animHashName = `${clipShortName}_anim`;
 
   const boneXml = boneEntries
     .map(
-      (b) => `    <Item>\n      <BoneId value="${b.boneId}" />\n      <Track value="${b.track}" />\n      <Unk0 value="${b.track}" />\n    </Item>`
+      (b) =>
+        `    <Item>\n     <BoneId value="${b.boneId}" />\n     <Track value="${b.track}" />\n     <Unk0 value="${b.track}" />\n    </Item>`
     )
     .join('\n');
 
-  const channelsXml = boneEntries
-    .map((b) => {
-      const lines = sampled.map((pose) => {
-        const tf = pose[b.name];
-        if (b.track === 0) {
-          const p = tf?.pos ?? [0, 0, 0];
-          return `        ${p[0].toFixed(5)} ${p[1].toFixed(5)} ${p[2].toFixed(5)}`;
-        }
-        const r = tf?.rot ?? [0, 0, 0, 1];
-        return `        ${r[0].toFixed(5)} ${r[1].toFixed(5)} ${r[2].toFixed(5)} ${r[3].toFixed(5)}`;
-      });
-      return `      <Item>\n        <Type value="${b.track === 0 ? 'StaticVector3' : 'StaticQuaternion'}" />\n        <Values>\n${lines.join('\n')}\n        </Values>\n      </Item>`;
+  const sequencesXml = ranges
+    .map((range, sIdx) => {
+      const numFrames = Math.max(1, range.end - range.start);
+      const seqHashName = `hash_${sIdx.toString(16).padStart(8, '0')}`;
+      const sequenceDataXml = boneEntries
+        .map((entry) => {
+          const chCount = entry.track === 0 ? 3 : 4;
+          const chanItems: string[] = [];
+          for (let chIdx = 0; chIdx < chCount; chIdx++) {
+            const values: number[] = new Array(numFrames);
+            for (let f = 0; f < numFrames; f++) {
+              const tf = sampled[range.start + f][entry.boneName];
+              const rawVal = !tf
+                ? chIdx === 3 && entry.track === 1
+                  ? 1
+                  : 0
+                : entry.track === 0
+                  ? (tf.pos?.[chIdx] ?? 0)
+                  : tf.rot[chIdx];
+              const rounded = Number(rawVal.toFixed(6));
+              values[f] = Object.is(rounded, -0) ? 0 : rounded;
+            }
+            let min = values[0];
+            let max = values[0];
+            for (let f = 1; f < numFrames; f++) {
+              if (values[f] < min) min = values[f];
+              if (values[f] > max) max = values[f];
+            }
+            if (Math.abs(max - min) < 1e-6) {
+              chanItems.push(
+                `        <Item>\n         <Type value="StaticFloat" />\n         <Value value="${fmtFloat(min)}" />\n        </Item>`
+              );
+            } else {
+              const rawQuantum = (max - min) / 65535;
+              const quantum = Math.max(1e-6, Math.ceil(rawQuantum * 1e8) / 1e8);
+              const valsBlock = formatValuesArray(values, '          ');
+              chanItems.push(
+                `        <Item>\n         <Type value="QuantizeFloat" />\n         <Quantum value="${fmtFloat(quantum)}" />\n         <Offset value="${fmtFloat(min)}" />\n         <Values>\n${valsBlock}\n         </Values>\n        </Item>`
+              );
+            }
+          }
+          return `      <Item>\n       <Channels>\n${chanItems.join('\n')}\n       </Channels>\n      </Item>`;
+        })
+        .join('\n');
+      return `    <Item>\n     <Hash>${escapeXml(seqHashName)}</Hash>\n     <FrameCount value="${numFrames}" />\n     <SequenceData>\n${sequenceDataXml}\n     </SequenceData>\n    </Item>`;
     })
     .join('\n');
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <ClipDictionary>
-  <Clips>
-    <Item>
-      <Name>${clip.name}_clip</Name>
-      <AnimationName>${clip.name}</AnimationName>
-      <Duration value="${clip.duration.toFixed(4)}" />
-    </Item>
-  </Clips>
-  <Animations>
-    <Item>
-      <Hash>${clip.name}</Hash>
-      <Frames value="${totalFrames}" />
-      <Duration value="${clip.duration.toFixed(4)}" />
-      <BoneIds>
+ <Clips>
+  <Item>
+   <Hash>${escapeXml(clipShortName)}</Hash>
+   <Name>${escapeXml(clipFullName)}</Name>
+   <Type value="Animation" />
+   <Unknown30 value="0" />
+   <Tags />
+   <Properties />
+   <AnimationHash>${escapeXml(animHashName)}</AnimationHash>
+   <StartTime value="0" />
+   <EndTime value="${fmtFloat(duration)}" />
+   <Rate value="1" />
+  </Item>
+ </Clips>
+ <Animations>
+  <Item>
+   <Hash>${escapeXml(animHashName)}</Hash>
+   <Unknown10 value="0" />
+   <FrameCount value="${totalFrames}" />
+   <SequenceFrameLimit value="${seqFrameLimit}" />
+   <Duration value="${fmtFloat(duration)}" />
+   <Unknown1C>${escapeXml(animHashName)}</Unknown1C>
+   <BoneIds>
 ${boneXml}
-      </BoneIds>
-      <Sequences>
-        <Item>
-          <NumFrames value="${totalFrames}" />
-          <Channels>
-${channelsXml}
-          </Channels>
-        </Item>
-      </Sequences>
-    </Item>
-  </Animations>
+   </BoneIds>
+   <Sequences>
+${sequencesXml}
+   </Sequences>
+  </Item>
+ </Animations>
 </ClipDictionary>
 `;
 }
